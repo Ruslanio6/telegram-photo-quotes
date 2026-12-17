@@ -1,0 +1,661 @@
+diff --git a/Telegram/BUILD b/Telegram/BUILD
+index 9ad13cf3..6b275918 100644
+--- a/Telegram/BUILD
++++ b/Telegram/BUILD
+@@ -1783,6 +1783,7 @@ ios_application(
+     ],
+     resources = [
+         ":LaunchScreen",
++        "PhotoQuoteLantern.png",
+         #":DefaultAppIcon",
+     ],
+     frameworks = [
+diff --git a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+index 6cf628f0..5d985754 100644
+--- a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
++++ b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+@@ -50,12 +50,15 @@ public struct EngineMessageReplyQuote: Codable, Equatable {
+         case entities = "e"
+         case media = "m"
+         case offset = "o"
++        case photoRegion = "pr"
+     }
+     
+     public var text: String
+     public var offset: Int?
+     public var entities: [MessageTextEntity]
+     public var media: Media?
++    /// Position in the original, upright image, expressed in unit coordinates.
++    public var photoRegion: CGRect? = nil
+     
+     public init(text: String, offset: Int?, entities: [MessageTextEntity], media: Media?) {
+         self.text = text
+@@ -67,6 +70,7 @@ public struct EngineMessageReplyQuote: Codable, Equatable {
+     public init(from decoder: Decoder) throws {
+         let container = try decoder.container(keyedBy: CodingKeys.self)
+         
++        self.photoRegion = try container.decodeIfPresent(CGRect.self, forKey: .photoRegion)
+         self.text = try container.decode(String.self, forKey: .text)
+         self.offset = (try container.decodeIfPresent(Int32.self, forKey: .offset)).flatMap(Int.init)
+         self.entities = try container.decode([MessageTextEntity].self, forKey: .entities)
+@@ -81,6 +85,7 @@ public struct EngineMessageReplyQuote: Codable, Equatable {
+     public func encode(to encoder: Encoder) throws {
+         var container = encoder.container(keyedBy: CodingKeys.self)
+         
++        try container.encodeIfPresent(self.photoRegion, forKey: .photoRegion)
+         try container.encode(self.text, forKey: .text)
+         try container.encodeIfPresent(self.offset.flatMap(Int32.init(clamping:)), forKey: .offset)
+         try container.encode(self.entities, forKey: .entities)
+@@ -92,7 +97,7 @@ public struct EngineMessageReplyQuote: Codable, Equatable {
+     }
+     
+     public static func ==(lhs: EngineMessageReplyQuote, rhs: EngineMessageReplyQuote) -> Bool {
+-        if lhs.text != rhs.text {
++        if lhs.photoRegion != rhs.photoRegion || lhs.text != rhs.text {
+             return false
+         }
+         if lhs.offset != rhs.offset {
+diff --git a/submodules/TelegramUI/Components/Chat/ChatInputMessageAccessoryPanel/Sources/ChatInputMessageAccessoryPanel.swift b/submodules/TelegramUI/Components/Chat/ChatInputMessageAccessoryPanel/Sources/ChatInputMessageAccessoryPanel.swift
+index c1735881..3604313f 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatInputMessageAccessoryPanel/Sources/ChatInputMessageAccessoryPanel.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatInputMessageAccessoryPanel/Sources/ChatInputMessageAccessoryPanel.swift
+@@ -268,6 +268,7 @@ public final class ChatInputMessageAccessoryPanel: Component {
+         private let closeButtonIcon: GlassBackgroundView.ContentImageView
+         private let longPressGestureRecognizer: UILongPressGestureRecognizer
+         
++        private var photoQuotePreview: (image: TelegramMediaImage, view: TransformImageView)?
+         private let lineView: UIImageView
+         private let titleNode: CompositeTextNode
+         private let text = ComponentView<Empty>()
+@@ -920,7 +921,29 @@ public final class ChatInputMessageAccessoryPanel: Component {
+                 }
+             }
+             
+-            let textInsets = UIEdgeInsets(top: 10.0, left: 8.0, bottom: 0.0, right: 44.0)
++            var textInsets = UIEdgeInsets(top: 10.0, left: 8.0, bottom: 0.0, right: 44.0)
++            if case let .reply(reply) = component.contents, let quote = reply.quote, quote.photoRegion != nil,
++               let image = quote.media as? TelegramMediaImage, let representation = largestRepresentationForPhoto(image),
++               let message = self.messages.first, !message._asMessage().containsSecretMedia {
++                let size = CGSize(width: 36, height: 36)
++                if self.photoQuotePreview?.image.isEqual(to: image) != true {
++                    self.photoQuotePreview?.view.removeFromSuperview()
++                    let preview = TransformImageView(frame: .zero)
++                    preview.isUserInteractionEnabled = false
++                    self.addSubview(preview)
++                    self.photoQuotePreview = (image, preview)
++                    preview.asyncLayout()(TransformImageArguments(corners: ImageCorners(radius: 5),
++                        imageSize: representation.dimensions.cgSize.aspectFilled(size), boundingSize: size, intrinsicInsets: .zero))()
++                    preview.setSignal(chatMessagePhotoThumbnail(account: component.context.account,
++                        userLocation: .peer(message.id.peerId), photoReference: .message(message: MessageReference(message._asMessage()), media: image),
++                        blurred: message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute })))
++                }
++                self.photoQuotePreview?.view.frame = CGRect(origin: CGPoint(x: lineFrame.maxX + textInsets.left, y: lineFrame.midY - size.height / 2), size: size)
++                textInsets.left += size.width + 8
++            } else {
++                self.photoQuotePreview?.view.removeFromSuperview()
++                self.photoQuotePreview = nil
++            }
+             
+             self.titleNode.components = titleText
+             let titleSize = self.titleNode.update(constrainedSize: CGSize(width: availableSize.width - lineFrame.maxX - textInsets.left - textInsets.right, height: 100.0))
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index 2dcfc95e..0534d21c 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -690,6 +690,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+     private let backgroundWallpaperNode: ChatMessageBubbleBackdrop
+     private let backgroundNode: ChatMessageBackground
+     private var backgroundHighlightNode: ChatMessageBackground?
++    private weak var photoQuoteOverlay: ASDisplayNode?
+     private let shadowNode: ChatMessageShadowNode
+     private var clippingNode: ChatMessageBubbleClippingNode
+     
+@@ -6793,6 +6794,72 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+         }
+     }
+     
++    public var quoteHighlightColor: UIColor {
++        guard let item = self.item else { return .clear }
++        if let authorNameColor = self.authorNameColor {
++            return authorNameColor.withMultipliedAlpha(0.2)
++        }
++        let theme = item.presentationData.theme
++        let message = theme.theme.chat.message
++        let bubble = item.message.effectivelyIncoming(item.context.account.peerId) ? message.incoming.bubble : message.outgoing.bubble
++        return (theme.wallpaper.hasWallpaper ? bubble.withWallpaper : bubble.withoutWallpaper).highlightedFill
++    }
++
++    private func shrinkQuoteBackground(_ background: ChatMessageBackground, to frame: CGRect, transition: ContainedViewLayoutTransition) {
++        background.updateLayout(size: frame.size, transition: transition)
++        transition.updateFrame(node: background, frame: frame)
++        background.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.1, delay: 0.05, removeOnCompletion: false, completion: { [weak background] _ in
++            background?.removeFromSupernode()
++        })
++    }
++
++    public func animatePhotoQuoteHighlight(_ fill: UIView, in mediaView: UIView, rect: CGRect) {
++        guard let item = self.item, let type = self.backgroundType else { return }
++        self.photoQuoteOverlay?.removeFromSupernode()
++
++        // The highlight must sit above opaque media, while still following the message as it scrolls.
++        let content = self.mainContextSourceNode.contentNode
++        let overlay = ASDisplayNode()
++        overlay.isUserInteractionEnabled = false
++        overlay.frame = content.bounds
++        content.addSubnode(overlay)
++        self.photoQuoteOverlay = overlay
++        let target = mediaView.convert(rect, to: overlay.view)
++        let source = type == .none ? mediaView.convert(mediaView.bounds, to: overlay.view) : self.backgroundNode.frame
++
++        if UIAccessibility.isReduceMotionEnabled {
++            overlay.view.addSubview(fill)
++            fill.frame = target
++        } else {
++            let background = ChatMessageBackground()
++            if type != .none {
++                let graphics = PresentationResourcesChat.principalGraphics(theme: item.presentationData.theme.theme, wallpaper: item.presentationData.theme.wallpaper, bubbleCorners: item.presentationData.chatBubbleCorners)
++                background.customHighlightColor = fill.backgroundColor
++                background.setType(type: type, highlighted: true, graphics: graphics, maskMode: true, hasWallpaper: true, transition: .immediate, backgroundNode: nil)
++                background.frame = source
++                background.updateLayout(size: source.size, transition: .immediate)
++                overlay.addSubnode(background)
++            }
++            overlay.view.addSubview(fill)
++            fill.frame = source
++            fill.alpha = type == .none ? 1.0 : 0.0
++
++            Queue.mainQueue().after(0.3) { [weak self, weak overlay, weak fill] in
++                guard let self, let overlay, self.photoQuoteOverlay === overlay, let fill else { return }
++                let transition: ContainedViewLayoutTransition = .animated(duration: 0.4, curve: .spring)
++                if type != .none {
++                    self.shrinkQuoteBackground(background, to: target, transition: transition)
++                    fill.alpha = 1.0
++                    fill.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.1, delay: 0.04)
++                }
++                transition.updateFrame(view: fill, frame: target)
++            }
++        }
++        overlay.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, delay: 1.5, removeOnCompletion: false, completion: { [weak overlay] _ in
++            overlay?.removeFromSupernode()
++        })
++    }
++
+     override public func updateHighlightedState(animated: Bool) {
+         super.updateHighlightedState(animated: animated)
+         
+@@ -6840,25 +6907,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+                         self.mainContextSourceNode.contentNode.insertSubnode(backgroundHighlightNode, aboveSubnode: self.backgroundNode)
+                         self.backgroundHighlightNode = backgroundHighlightNode
+                         
+-                        let hasWallpaper = item.presentationData.theme.wallpaper.hasWallpaper
+-                        let incoming: PresentationThemeBubbleColorComponents = !hasWallpaper ? item.presentationData.theme.theme.chat.message.incoming.bubble.withoutWallpaper : item.presentationData.theme.theme.chat.message.incoming.bubble.withWallpaper
+-                        let outgoing: PresentationThemeBubbleColorComponents = !hasWallpaper ? item.presentationData.theme.theme.chat.message.outgoing.bubble.withoutWallpaper : item.presentationData.theme.theme.chat.message.outgoing.bubble.withWallpaper
+-                        
+-                        let highlightColor: UIColor
+-                        if item.message.effectivelyIncoming(item.context.account.peerId) {
+-                            if let authorNameColor = self.authorNameColor {
+-                                highlightColor = authorNameColor.withMultipliedAlpha(0.2)
+-                            } else {
+-                                highlightColor = incoming.highlightedFill
+-                            }
+-                        } else {
+-                            if let authorNameColor = self.authorNameColor {
+-                                highlightColor = authorNameColor.withMultipliedAlpha(0.2)
+-                            } else {
+-                                highlightColor = outgoing.highlightedFill
+-                            }
+-                        }
+-                        
++                        let highlightColor = self.quoteHighlightColor
+                         backgroundHighlightNode.customHighlightColor = highlightColor
+                         backgroundHighlightNode.setType(type: backgroundType, highlighted: true, graphics: graphics, maskMode: true, hasWallpaper: true, transition: .immediate, backgroundNode: nil)
+                         
+@@ -6900,11 +6949,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+                                     if let quoteFrame {
+                                         self.backgroundHighlightNode = nil
+                                         
+-                                        backgroundHighlightNode.updateLayout(size: quoteFrame.size, transition: transition)
+-                                        transition.updateFrame(node: backgroundHighlightNode, frame: quoteFrame)
+-                                        backgroundHighlightNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.1, delay: 0.05, removeOnCompletion: false, completion: { [weak backgroundHighlightNode] _ in
+-                                            backgroundHighlightNode?.removeFromSupernode()
+-                                        })
++                                        self.shrinkQuoteBackground(backgroundHighlightNode, to: quoteFrame, transition: transition)
+                                     }
+                                 }
+                             })
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift
+index 302ffb3c..7059470d 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageReplyInfoNode/Sources/ChatMessageReplyInfoNode.swift
+@@ -551,8 +551,10 @@ public class ChatMessageReplyInfoNode: ASDisplayNode {
+                     }
+                 }
+             } else if let message = arguments.message, !message.containsSecretMedia {
++                let quote = arguments.quote?.quote
++                let photo = quote?.photoRegion == nil ? nil : quote?.media as? TelegramMediaImage
+                 for media in message.media {
+-                    if let image = media as? TelegramMediaImage {
++                    if let image = photo ?? (media as? TelegramMediaImage) {
+                         updatedMediaReference = .message(message: MessageReference(message), media: image)
+                         if let representation = largestRepresentationForPhoto(image) {
+                             imageDimensions = representation.dimensions.cgSize
+diff --git a/submodules/TelegramUI/Components/Chat/ReplyAccessoryPanelNode/Sources/ReplyAccessoryPanelNode.swift b/submodules/TelegramUI/Components/Chat/ReplyAccessoryPanelNode/Sources/ReplyAccessoryPanelNode.swift
+index ba6a9ddb..aece8928 100644
+--- a/submodules/TelegramUI/Components/Chat/ReplyAccessoryPanelNode/Sources/ReplyAccessoryPanelNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ReplyAccessoryPanelNode/Sources/ReplyAccessoryPanelNode.swift
+@@ -187,8 +187,10 @@ public final class ReplyAccessoryPanelNode: AccessoryPanelNode {
+                 var imageDimensions: CGSize?
+                 var isRoundImage = false
+                 if let message = message, !message.containsSecretMedia {
++                    let quote = strongSelf.quote
++                    let photo = quote?.photoRegion == nil ? nil : quote?.media as? TelegramMediaImage
+                     for media in message.media {
+-                        if let image = media as? TelegramMediaImage {
++                        if let image = photo ?? (media as? TelegramMediaImage) {
+                             updatedMediaReference = .message(message: MessageReference(message), media: image)
+                             if let representation = largestRepresentationForPhoto(image) {
+                                 imageDimensions = representation.dimensions.cgSize
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index b1ea96b8..be4472bc 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -1304,6 +1304,15 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             |> deliverOnMainQueue
+             |> map { accountAndSettings -> UnauthorizedApplicationContext? in
+                 return accountAndSettings.flatMap { account, otherAccountPhoneNumbers in
++                    if QuickAttachDemo.isEnabled {
++                        // The local account becomes active asynchronously. Presenting a login
++                        // controller in the meantime covers the demo chat with the welcome tour.
++                        let _ = QuickAttachDemo.authorizeLocalAccount(
++                            accountManager: sharedApplicationContext.sharedContext.accountManager,
++                            account: account
++                        ).start()
++                        return nil
++                    }
+                     return UnauthorizedApplicationContext(apiId: buildConfig.apiId, apiHash: buildConfig.apiHash, sharedContext: sharedApplicationContext.sharedContext, account: account, otherAccountPhoneNumbers: otherAccountPhoneNumbers)
+                 }
+             }
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index 94e56e9e..1be3f087 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -62,11 +62,6 @@ final class UnauthorizedApplicationContext {
+             self?.authorizationCompleted = true
+         }
+ 
+-        if QuickAttachDemo.isEnabled {
+-            self.authorizationCompleted = true
+-            let _ = QuickAttachDemo.authorizeLocalAccount(accountManager: sharedContext.accountManager, account: account).start()
+-        }
+-        
+         self.isReady.set(self.rootController.ready.get())
+         
+         account.shouldBeServiceTaskMaster.set(sharedContext.applicationBindings.applicationInForeground |> map { value -> AccountServiceTaskMasterMode in
+@@ -268,7 +263,11 @@ final class AuthorizedApplicationContext {
+         }
+ 
+         if QuickAttachDemo.isEnabled && context.account.peerId == QuickAttachDemo.accountPeerId {
+-            let _ = QuickAttachDemo.seedLocalDialogs(postbox: context.account.postbox).start()
++            let _ = (QuickAttachDemo.seedLocalDialogs(postbox: context.account.postbox)
++            |> deliverOnMainQueue).start(next: { [weak self] _ in
++                guard let self, self.rootController.viewControllers.count == 1 else { return }
++                self.rootController.pushViewController(ChatControllerImpl(context: context, chatLocation: .peer(id: QuickAttachDemo.chatPeerId)))
++            })
+         }
+         
+         let accountId = context.account.id
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatMessageActionOptions.swift b/submodules/TelegramUI/Sources/Chat/ChatMessageActionOptions.swift
+index 4669b24c..6c52b32b 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatMessageActionOptions.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatMessageActionOptions.swift
+@@ -19,6 +19,8 @@ import ChatMessageWebpageBubbleContentNode
+ import PremiumUI
+ import UndoUI
+ import WebsiteType
++import PhotoResources
++import Postbox
+ 
+ private enum OptionsId: Hashable {
+     case reply
+@@ -356,6 +358,16 @@ func presentChatForwardOptions(selfController: ChatControllerImpl, sourceView: U
+     presentChatInputOptions(selfController: selfController, sourceView: sourceView, initialId: .forward)
+ }
+ 
++// The context menu renders the backing image directly, so resolve the symbol tint first.
++private func photoQuoteMenuIcon(_ name: String, theme: PresentationTheme) -> UIImage? {
++    guard let symbol = UIImage(systemName: name)?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal) else {
++        return nil
++    }
++    return UIGraphicsImageRenderer(size: symbol.size).image { _ in
++        symbol.draw(at: .zero)
++    }
++}
++
+ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, chatController: ChatControllerImpl) -> Signal<ContextController.Items, NoError> {
+     guard let replySubject = selfController.presentationInterfaceState.interfaceState.replyMessageSubject else {
+         return .complete()
+@@ -408,7 +420,7 @@ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, ch
+         
+         var items: [ContextMenuItem] = []
+         
+-        if replySubject.quote != nil {
++        if let quote = replySubject.quote, quote.photoRegion == nil {
+             items.append(.action(ContextMenuActionItem(text: selfController.presentationData.strings.Conversation_MessageOptionsQuoteSelectedPart, icon: { theme in
+                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/QuoteSelected"), color: theme.contextMenu.primaryColor)
+             }, action: { _, f in
+@@ -477,6 +489,44 @@ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, ch
+             })))
+         }
+         
++        if QuickAttachDemo.isEnabled, replySubject.messageId.peerId == QuickAttachDemo.chatPeerId,
++           let message = messages.first, let photo = message.media.first as? TelegramMediaImage,
++           let representation = largestRepresentationForPhoto(photo),
++           let path = selfController.context.account.postbox.mediaBox.completedResourcePath(representation.resource) {
++            items.append(.action(ContextMenuActionItem(text: "Select Photo Area", icon: { theme in
++                photoQuoteMenuIcon("viewfinder", theme: theme)
++            }, action: { [weak selfController, weak chatController] menu, _ in
++                guard let selfController, let chatController, let menu,
++                      let target = chatController.photoQuoteTarget(id: message.id),
++                      let image = UIImage(contentsOfFile: path) else { return }
++
++                let selection = PhotoQuoteSelection(host: chatController.chatDisplayNode, target: target) { [weak selfController, weak menu] region in
++                    guard let selfController, let menu,
++                          let quote = QuickAttachDemo.makePhotoQuote(image: image, region: region, postbox: selfController.context.account.postbox) else { return }
++                    var subject = replySubject
++                    subject.quote = quote
++                    subject.innerSubject = nil
++                    selfController.updateChatPresentationInterfaceState(animated: false, interactive: true, {
++                        $0.updatedInterfaceState { $0.withUpdatedReplyMessageSubject(subject).withoutSelectionState() }
++                    })
++                    menu.dismiss(completion: { [weak selfController] in
++                        selfController?.chatDisplayNode.ensureInputViewFocused()
++                    })
++                }
++                let back = ContextMenuActionItem(text: selfController.presentationData.strings.Common_Back, icon: { theme in
++                    generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Back"), color: theme.contextMenu.primaryColor)
++                }, iconPosition: .left, action: { controller, _ in
++                    controller?.popItems()
++                })
++                let hint = ContextMenuActionItem(text: "Drag to select an area", icon: { theme in
++                    photoQuoteMenuIcon("hand.draw", theme: theme)
++                }, action: nil as ((ContextMenuActionItem.Action) -> Void)?)
++                menu.pushItems(items: .single(ContextController.Items(content: .list([.action(back), .separator, .action(hint)]), dismissed: { [weak selection] in
++                    selection?.cancel()
++                })))
++            })))
++        }
++
+         var canReplyInAnotherChat = true
+         if replySubject.messageId.namespace == Namespaces.Message.EphemeralLocal {
+             canReplyInAnotherChat = false
+@@ -587,7 +637,7 @@ private func chatReplyOptions(selfController: ChatControllerImpl, sourceView: UI
+     }
+     
+     var replyQuote: ChatControllerSubject.MessageOptionsInfo.Quote?
+-    if let quote = replySubject.quote {
++    if let quote = replySubject.quote, quote.photoRegion == nil {
+         replyQuote = ChatControllerSubject.MessageOptionsInfo.Quote(messageId: replySubject.messageId, text: quote.text, offset: quote.offset)
+     }
+     selectionState.set(selfController.context.account.postbox.messagesAtIds([replySubject.messageId])
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 0da81bf1..11d6500d 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -2211,6 +2211,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+             guard let self else {
+                 return
+             }
++            if QuickAttachDemo.isEnabled, self.revealPhotoQuote(from: fromId, original: id) {
++                return
++            }
+             self.navigateToMessage(fromId: fromId, id: id, params: params)
+         }, navigateToMessageStandalone: { [weak self] id in
+             self?.navigateToMessage(from: nil, to: .id(id, NavigateToMessageParams(timestamp: nil, quote: nil)), forceInCurrentChat: false)
+diff --git a/submodules/TelegramUI/Sources/ChatControllerNode.swift b/submodules/TelegramUI/Sources/ChatControllerNode.swift
+index 4d5f939c..172da95e 100644
+--- a/submodules/TelegramUI/Sources/ChatControllerNode.swift
++++ b/submodules/TelegramUI/Sources/ChatControllerNode.swift
+@@ -41,7 +41,7 @@ import ChatMessageBubbleItemNode
+ import ChatMessageSelectionNode
+ import ManagedDiceAnimationNode
+ import ChatMessageTransitionNode
+-import TextFieldComponent
++import class TextFieldComponent.TextFieldComponent
+ import ChatLoadingNode
+ import ChatRecentActionsController
+ import UIKitRuntimeUtils
+@@ -286,6 +286,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+     private var disappearingNode: ChatInputNode?
+     
+     private(set) var textInputPanelNode: ChatTextInputPanelNode?
++    weak var photoQuoteSelection: PhotoQuoteSelection?
+     private var quickAttachOverlay: QuickAttachFlowOverlayView?
+     private var quickAttachBackdrop: UIVisualEffectView?
+     private var quickAttachButtonVisualRestoreState: (superview: UIView, index: Int, frame: CGRect)?
+@@ -5049,6 +5050,9 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+         switch self.chatPresentationInterfaceState.mode {
+         case .standard(.previewing):
+             if let subject = self.controller?.subject, case let .messageOptions(_, _, info) = subject, case .reply = info {
++                if let selection = self.photoQuoteSelection, let hit = selection.hitTest(self.view.convert(point, to: selection), with: event) {
++                    return hit
++                }
+                 if let controller = self.controller {
+                     if let result = controller.presentationContext.hitTest(view: self.view, point: point, with: event) {
+                         return result
+@@ -5704,7 +5708,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
+                 return
+             }
+             
+-            if let replyMessageSubject = self.chatPresentationInterfaceState.interfaceState.replyMessageSubject, let quote = replyMessageSubject.quote {
++            if let replyMessageSubject = self.chatPresentationInterfaceState.interfaceState.replyMessageSubject, let quote = replyMessageSubject.quote, quote.photoRegion == nil {
+                 if let replyMessage = self.chatPresentationInterfaceState.replyMessage {
+                     let nsText = replyMessage.text as NSString
+                     var startIndex = 0
+diff --git a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+index b547dd3b..4ed888ff 100644
+--- a/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
++++ b/submodules/TelegramUI/Sources/ChatHistoryListNode.swift
+@@ -3650,6 +3650,20 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
+         }
+     }
+     
++    // The playground uses a custom, local history that doesn't observe chatHistoryLocationValue.
++    func scrollToPhotoQuote(_ id: MessageId, completion: @escaping () -> Void) {
++        guard let historyView = self.historyView else { return }
++        for (index, entry) in historyView.filteredEntries.reversed().enumerated() {
++            guard case let .MessageEntry(message, _, _, _, _, _) = entry, message.id == id else { continue }
++            let scroll = ListViewScrollToItem(index: index, position: .center(.top),
++                animated: !UIAccessibility.isReduceMotionEnabled, curve: .Spring(duration: 0.4),
++                directionHint: .Down, displayLink: true)
++            self.listView.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [],
++                options: [.Synchronous], scrollToItem: scroll, updateOpaqueState: nil, completion: { _ in completion() })
++            return
++        }
++    }
++
+     public func scrollToMessage(from fromIndex: MessageIndex, to toIndex: MessageIndex, animated: Bool, highlight: Bool = true, quote: (string: String, offset: Int?)? = nil, subject: EngineMessageReplyInnerSubject? = nil, scrollPosition: ListViewScrollPosition = .center(.bottom), setupReply: Bool = false) {
+         self.chatHistoryLocationValue = ChatHistoryLocationInput(content: .Scroll(subject: MessageHistoryScrollToSubject(index: .message(toIndex), quote: quote.flatMap { quote in MessageHistoryScrollToSubject.Quote(string: quote.string, offset: quote.offset) }, subject: subject, setupReply: setupReply), anchorIndex: .message(toIndex), sourceIndex: .message(fromIndex), scrollPosition: scrollPosition, animated: animated, highlight: highlight, setupReply: setupReply), id: self.takeNextHistoryLocationId())
+     }
+diff --git a/submodules/TelegramUI/Sources/QuickAttachDemoDialogs.swift b/submodules/TelegramUI/Sources/QuickAttachDemoDialogs.swift
+index 5408d1c1..96911f9b 100644
+--- a/submodules/TelegramUI/Sources/QuickAttachDemoDialogs.swift
++++ b/submodules/TelegramUI/Sources/QuickAttachDemoDialogs.swift
+@@ -1,4 +1,5 @@
+ import Foundation
++import UIKit
+ import Postbox
+ import SwiftSignalKit
+ import TelegramCore
+@@ -22,15 +23,21 @@ private struct QuickAttachDemoDialog {
+ private let quickAttachDemoDialogs: [QuickAttachDemoDialog] = [
+     QuickAttachDemoDialog(
+         peerId: QuickAttachDemo.chatPeerId,
+-        firstName: "Ksusha",
+-        lastName: nil,
++        firstName: "Anya",
++        lastName: "Kovaleva",
+         color: .blue,
+         unreadCount: 0,
+         messages: [
+-            QuickAttachDemoDialogMessage(id: 101, timestampOffset: -420, incoming: true, text: "Hey! Are you home yet?"),
+-            QuickAttachDemoDialogMessage(id: 102, timestampOffset: -360, incoming: false, text: "Yep, just walked in 🙌"),
+-            QuickAttachDemoDialogMessage(id: 103, timestampOffset: -300, incoming: true, text: "Send me the photos from the walk before you forget"),
+-            QuickAttachDemoDialogMessage(id: 104, timestampOffset: -240, incoming: false, text: "Sure! Btw, try holding the paperclip — new quick attach 😏")
++            QuickAttachDemoDialogMessage(id: 109, timestampOffset: -260, incoming: false, text: "how was girls’ night? 👀"),
++            QuickAttachDemoDialogMessage(id: 110, timestampOffset: -233, incoming: true, text: "we found the tiniest karaoke bar"),
++            QuickAttachDemoDialogMessage(id: 111, timestampOffset: -229, incoming: true, text: "six seats and one mic"),
++            QuickAttachDemoDialogMessage(id: 112, timestampOffset: -202, incoming: false, text: "please tell me you took pics"),
++            QuickAttachDemoDialogMessage(id: 113, timestampOffset: -165, incoming: true, text: "like 80"),
++            QuickAttachDemoDialogMessage(id: 114, timestampOffset: -162, incoming: true, text: "and this is the only good one 😭"),
++            QuickAttachDemoDialogMessage(id: 115, timestampOffset: -138, incoming: true, text: "just the three of us 🫶"),
++            QuickAttachDemoDialogMessage(id: 116, timestampOffset: -76, incoming: false, text: "wait WHAT is that behind you guys 😭"),
++            QuickAttachDemoDialogMessage(id: 117, timestampOffset: -44, incoming: true, text: "oh that’s Gary"),
++            QuickAttachDemoDialogMessage(id: 118, timestampOffset: -35, incoming: true, text: "he’s a regular")
+         ]
+     ),
+     QuickAttachDemoDialog(
+@@ -40,7 +47,7 @@ private let quickAttachDemoDialogs: [QuickAttachDemoDialog] = [
+         color: .green,
+         unreadCount: 1,
+         messages: [
+-            QuickAttachDemoDialogMessage(id: 201, timestampOffset: -540, incoming: true, text: "Анимация уже ощущается намного лучше")
++            QuickAttachDemoDialogMessage(id: 201, timestampOffset: -540, incoming: true, text: "The animation feels much better now")
+         ]
+     ),
+     QuickAttachDemoDialog(
+@@ -50,7 +57,7 @@ private let quickAttachDemoDialogs: [QuickAttachDemoDialog] = [
+         color: .violet,
+         unreadCount: 1,
+         messages: [
+-            QuickAttachDemoDialogMessage(id: 301, timestampOffset: -900, incoming: true, text: "Катя: Финальный макет прикрепила")
++            QuickAttachDemoDialogMessage(id: 301, timestampOffset: -900, incoming: true, text: "I’ve attached the final design")
+         ]
+     ),
+     QuickAttachDemoDialog(
+@@ -60,7 +67,7 @@ private let quickAttachDemoDialogs: [QuickAttachDemoDialog] = [
+         color: .orange,
+         unreadCount: 0,
+         messages: [
+-            QuickAttachDemoDialogMessage(id: 401, timestampOffset: -1320, incoming: false, text: "Окей, посмотрю вечером")
++            QuickAttachDemoDialogMessage(id: 401, timestampOffset: -1320, incoming: false, text: "Sure, I’ll take a look tonight")
+         ]
+     ),
+     QuickAttachDemoDialog(
+@@ -70,7 +77,7 @@ private let quickAttachDemoDialogs: [QuickAttachDemoDialog] = [
+         color: .pink,
+         unreadCount: 1,
+         messages: [
+-            QuickAttachDemoDialogMessage(id: 501, timestampOffset: -2100, incoming: true, text: "Мама: Позвони, когда освободишься")
++            QuickAttachDemoDialogMessage(id: 501, timestampOffset: -2100, incoming: true, text: "Call me when you’re free")
+         ]
+     ),
+     QuickAttachDemoDialog(
+@@ -110,6 +117,30 @@ private func makeQuickAttachDemoUser(id: PeerId, firstName: String, lastName: St
+ }
+ 
+ extension QuickAttachDemo {
++    private static func storePhoto(_ image: UIImage, in postbox: Postbox, id: Int64) -> TelegramMediaImage? {
++        guard let data = image.jpegData(compressionQuality: 0.94), let pixels = image.cgImage else {
++            return nil
++        }
++        let resource = LocalFileMediaResource(fileId: id)
++        postbox.mediaBox.storeResourceData(resource.id, data: data, synchronous: true)
++        let representation = TelegramMediaImageRepresentation(
++            dimensions: PixelDimensions(width: Int32(pixels.width), height: Int32(pixels.height)),
++            resource: resource, progressiveSizes: [], immediateThumbnailData: nil
++        )
++        return TelegramMediaImage(imageId: MediaId(namespace: Namespaces.Media.LocalImage, id: id),
++            representations: [representation], immediateThumbnailData: nil, reference: nil, partialReference: nil, flags: [])
++    }
++
++    static func makePhotoQuote(image: UIImage, region: CGRect, postbox: Postbox, id: Int64 = Int64.random(in: 1 ... Int64.max)) -> EngineMessageReplyQuote? {
++        guard let original = image.cgImage else { return nil }
++        let pixels = region.applying(CGAffineTransform(scaleX: CGFloat(original.width), y: CGFloat(original.height))).integral
++        guard let crop = original.cropping(to: pixels),
++              let preview = self.storePhoto(UIImage(cgImage: crop), in: postbox, id: id) else { return nil }
++        var quote = EngineMessageReplyQuote(text: "Photo selection", offset: nil, entities: [], media: preview)
++        quote.photoRegion = region
++        return quote
++    }
++
+     static func isEditableMessage(_ message: EngineRawMessage) -> Bool {
+         return isEnabled
+             && localDialogMessageIds(peerId: message.id.peerId) != nil
+@@ -324,6 +355,9 @@ extension QuickAttachDemo {
+     }
+ 
+     static func seedLocalDialogs(postbox: Postbox) -> Signal<Void, NoError> {
++        let photo = UIImage(named: "PhotoQuoteLantern.png")
++        let original = photo.flatMap { self.storePhoto($0, in: postbox, id: 790115) }
++        let quote = photo.flatMap { self.makePhotoQuote(image: $0, region: CGRect(x: 0.55, y: 0.008, width: 0.445, height: 0.36), postbox: postbox, id: 790116) }
+         return postbox.transaction { transaction -> Void in
+             let accountPeer = makeQuickAttachDemoUser(id: accountPeerId, firstName: "Quick Attach", lastName: nil, color: nil)
+             let dialogPeers = quickAttachDemoDialogs.map { dialog in
+@@ -332,10 +366,10 @@ extension QuickAttachDemo {
+             transaction.updatePeersInternal([accountPeer] + dialogPeers, update: { _, updated in
+                 return updated
+             })
+-            // A peer without a presence reads "last seen a long time ago": Ksusha is online, the rest recent.
++            // Anya is online. The other demo contacts were seen recently.
+             var presences: [PeerId: PeerPresence] = [:]
+             for dialog in quickAttachDemoDialogs {
+-                let status: UserPresenceStatus = dialog.firstName == "Ksusha" ? .present(until: Int32.max) : .recently(isHidden: false)
++                let status: UserPresenceStatus = dialog.peerId == chatPeerId ? .present(until: Int32.max) : .recently(isHidden: false)
+                 presences[dialog.peerId] = TelegramUserPresence(status: status, lastActivity: 0)
+             }
+             transaction.updatePeerPresencesInternal(presences: presences, merge: { _, updated in
+@@ -357,6 +391,16 @@ extension QuickAttachDemo {
+                 for message in dialog.messages {
+                     let messageId = MessageId(peerId: dialog.peerId, namespace: Namespaces.Message.Cloud, id: message.id)
+                     if !transaction.messageExists(id: messageId) {
++                        var attachments: [Media] = []
++                        var attributes: [MessageAttribute] = []
++                        if dialog.peerId == chatPeerId, message.id == 115, let original {
++                            attachments = [original]
++                        } else if dialog.peerId == chatPeerId, message.id == 116, let quote {
++                            attributes = [ReplyMessageAttribute(
++                                messageId: MessageId(peerId: chatPeerId, namespace: Namespaces.Message.Cloud, id: 115),
++                                threadMessageId: nil, quote: quote, isQuote: true, innerSubject: nil
++                            )]
++                        }
+                         messages.append(StoreMessage(
+                             id: messageId,
+                             customStableId: nil,
+@@ -365,14 +409,14 @@ extension QuickAttachDemo {
+                             threadId: nil,
+                             timestamp: now + message.timestampOffset,
+                             flags: message.incoming ? [.Incoming] : [],
+-                            tags: [],
++                            tags: attachments.isEmpty ? [] : [.photo, .photoOrVideo],
+                             globalTags: [],
+                             localTags: [],
+                             forwardInfo: nil,
+                             authorId: message.incoming ? dialog.peerId : accountPeerId,
+                             text: message.text,
+-                            attributes: [],
+-                            media: []
++                            attributes: attributes,
++                            media: attachments
+                         ))
+                     }
+                 }
+diff --git a/submodules/TelegramUI/Sources/SharedWakeupManager.swift b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+index 97de6187..45c07dc5 100644
+--- a/submodules/TelegramUI/Sources/SharedWakeupManager.swift
++++ b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+@@ -1140,6 +1140,15 @@ public final class SharedWakeupManager {
+             
+             for (account, primary, tasks) in self.accountsAndTasks {
+                 account.postbox.setCanBeginTransactions(true)
++                if QuickAttachDemo.isEnabled && account.peerId == QuickAttachDemo.accountPeerId {
++                    // This account only exists in Postbox. Starting a remote session
++                    // would log it out and restart the demo while the chat is open.
++                    account.shouldBeServiceTaskMaster.set(.single(.never))
++                    account.shouldExplicitelyKeepWorkerConnections.set(.single(false))
++                    account.shouldKeepOnlinePresence.set(.single(false))
++                    account.shouldKeepBackgroundDownloadConnections.set(.single(false))
++                    continue
++                }
+                 
+                 if (self.inForeground && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) {
+                     account.shouldBeServiceTaskMaster.set(.single(.always))
