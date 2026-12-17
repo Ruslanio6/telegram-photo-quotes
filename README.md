@@ -2,9 +2,14 @@
 
 **Quote part of a photo just like you’d quote a line of text.** Tap the quote to see the exact spot light up in the original message, right in the chat.
 
-[![Swipe to reply, select the fish lantern and reveal it in the original photo](Demo/preview.gif)](https://github.com/Ruslanio6/telegram-photo-quotes/releases/download/v1.0.0/PhotoQuotes.mp4)
+<a href="https://github.com/Ruslanio6/telegram-photo-quotes/releases/download/v1.0.0/PhotoQuotes-HQ.mp4">
+  <img src="Demo/preview.webp" width="560" alt="Swipe to reply, select the fish lantern and reveal it in the original photo">
+</a>
 
-[Watch the 18-second demo](https://github.com/Ruslanio6/telegram-photo-quotes/releases/download/v1.0.0/PhotoQuotes.mp4) · [Selection code](Feature/PhotoQuoteSelection.swift) · [Integration patch](changes.patch)
+**18-second demo · 60 fps**<br>
+[Download HQ · 3048 × 3048 · 169 MB](https://github.com/Ruslanio6/telegram-photo-quotes/releases/download/v1.0.0/PhotoQuotes-HQ.mp4) · [Smaller MP4 · 1920 × 1920 · 64 MB](https://github.com/Ruslanio6/telegram-photo-quotes/releases/download/v1.0.0/PhotoQuotes.mp4)
+
+[Selection code](Feature/PhotoQuoteSelection.swift) · [Integration patch](changes.patch)
 
 ## Try it
 
